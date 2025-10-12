@@ -51,6 +51,10 @@ DNSServer dns;
 String captiveStatusMessage;
 bool captiveStatusIsError = false;
 
+wifi_err_reason_t lastDisconnectReason = WIFI_REASON_UNSPECIFIED;
+bool lastDisconnectReasonValid = false;
+uint8_t skipStaDisconnectEvents = 0;
+
 // base64 decoder + logo handler (moved here so the handler is defined before registration)
 static inline int b64val(char c) {
   if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -116,6 +120,14 @@ void saveCreds(const String& ssid, const String& pass) {
   prefs.putString("ssid", ssid);
   prefs.putString("pass", pass);
   prefs.end();
+}
+
+void drainSkippedDisconnects(uint32_t timeoutMs = 200) {
+  uint32_t start = millis();
+  while (skipStaDisconnectEvents > 0 && millis() - start < timeoutMs) {
+    delay(1);
+  }
+  skipStaDisconnectEvents = 0;
 }
 
 void claimSD() {
@@ -186,42 +198,44 @@ String contentType(const String& filename) {
   return "application/octet-stream";
 }
 
-String htmlHeader(const String& title) {
-  return String(F("<!DOCTYPE html><html><head><meta charset='utf-8'>")) +
-         F("<meta name='viewport' content='width=device-width,initial-scale=1'>") +
-         F("<title>") + title + F("</title>") +
-         F("<style>:root{color-scheme:dark;}body{background:#0b1220;color:#e8ecf4;font-family:system-ui,'Segoe UI',Arial,sans-serif;margin:0;min-height:100vh;display:flex;flex-direction:column;}" )+
-         F("a{color:#8ab4f8;text-decoration:none;word-break:break-word;}a:hover{text-decoration:underline;}" )+
-         F("main{max-width:960px;margin:0 auto;padding:24px;flex:1;width:100%;box-sizing:border-box;}" )+
-         F("header{background:#10192f;border-bottom:1px solid #1f2a3c;box-shadow:0 2px 12px rgba(0,0,0,0.35);}" )+
-         F("header .wrap{max-width:960px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 24px;}" )+
-         F(".right{display:flex;align-items:center;gap:10px;}" )+
-         F(".btn{background:#2563eb;color:#fff;border:none;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:600;} .btn:hover{background:#1d4ed8;}" )+
-         F(".btn.ghost{background:transparent;color:#e8ecf4;border:1px solid #334155;} .btn.ghost:hover{background:#172036;}" )+
-         F(".btn.danger{border-color:#b91c1c;color:#ffb4b4;} .btn.danger:hover{background:#2a0f10;}" )+
+String htmlHeader(const String& title, bool showReset = true) {
+  String header = String(F("<!DOCTYPE html><html><head><meta charset='utf-8'>")) +
+                  F("<meta name='viewport' content='width=device-width,initial-scale=1'>") +
+                  F("<title>") + title + F("</title>") +
+                  F("<style>:root{color-scheme:dark;}body{background:#0b1220;color:#e8ecf4;font-family:system-ui,'Segoe UI',Arial,sans-serif;margin:0;min-height:100vh;display:flex;flex-direction:column;}" )+
+                  F("a{color:#8ab4f8;text-decoration:none;word-break:break-word;}a:hover{text-decoration:underline;}" )+
+                  F("main{max-width:960px;margin:0 auto;padding:24px;flex:1;width:100%;box-sizing:border-box;}" )+
+                  F("header{background:#10192f;border-bottom:1px solid #1f2a3c;box-shadow:0 2px 12px rgba(0,0,0,0.35);}" )+
+                  F("header .wrap{max-width:960px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 24px;}" )+
+                  F(".right{display:flex;align-items:center;gap:10px;}" )+
+                  F(".btn{background:#2563eb;color:#fff;border:none;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:600;} .btn:hover{background:#1d4ed8;}" )+
+                  F(".btn.ghost{background:transparent;color:#e8ecf4;border:1px solid #334155;} .btn.ghost:hover{background:#172036;}" )+
+                  F(".btn.danger{border-color:#b91c1c;color:#ffb4b4;} .btn.danger:hover{background:#2a0f10;}" )+
+                  F("#logoImg{width:42px;height:42px;display:block;filter:invert(1) grayscale(1) brightness(2);} " )+
+                  F("h1{font-size:1.4rem;font-weight:600;margin:0;color:#f1f5ff;}" )+
+                  F("footer{border-top:1px solid #1f2a3c;margin-top:40px;padding:16px 24px;background:#10192f;color:#97a5c7;}" )+
+                  F("table{border-collapse:collapse;width:100%;margin-top:16px;box-shadow:0 0 0 1px #1f2a3c;}" )+
+                  F("th,td{padding:10px;border-bottom:1px solid #1f2a3c;}th{text-align:left;color:#cbd7ff;}tr:hover td{background:#16233a;}" )+
+                  F("button{background:#2563eb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;font-weight:600;}button:hover{background:#1d4ed8;}" )+
+                  F("input,select{background:#0f1729;color:#e8ecf4;border:1px solid #1f2a3c;border-radius:6px;padding:8px;}" )+
+                  F("form{margin:0;}code{background:#1f2a3c;color:#f8fafc;padding:2px 6px;border-radius:4px;}label{font-weight:600;display:block;margin:12px 0 6px;}" )+
+                  F(".notice{border-radius:6px;padding:12px 16px;margin:0 0 20px;border:1px solid transparent;}" )+
+                  F(".notice.error{background:#2f1120;border-color:#7f1d1d;color:#fca5a5;}")+
+                  F("</style></head><body><header><div class='wrap'>")
+                  "<div style='display:flex;align-items:center;gap:12px'>"
+                  "<a href='/' title='PS2 SD Server home'><img id='logoImg' src='/logo.png' alt='PS2 logo'></a>"
+                  "<h1>PS2 SD Server</h1>"
+                  "</div>";
 
-         // ▼ Hier: Filter macht das Logo weiß
-         F("#logoImg{width:42px;height:42px;display:block;filter:invert(1) grayscale(1) brightness(2);} " )+
-         F("h1{font-size:1.4rem;font-weight:600;margin:0;color:#f1f5ff;}" )+
-         F("footer{border-top:1px solid #1f2a3c;margin-top:40px;padding:16px 24px;background:#10192f;color:#97a5c7;}" )+
-         F("table{border-collapse:collapse;width:100%;margin-top:16px;box-shadow:0 0 0 1px #1f2a3c;}" )+
-         F("th,td{padding:10px;border-bottom:1px solid #1f2a3c;}th{text-align:left;color:#cbd7ff;}tr:hover td{background:#16233a;}" )+
-         F("button{background:#2563eb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;font-weight:600;}button:hover{background:#1d4ed8;}" )+
-         F("input,select{background:#0f1729;color:#e8ecf4;border:1px solid #1f2a3c;border-radius:6px;padding:8px;}" )+
-         F("form{margin:0;}code{background:#1f2a3c;color:#f8fafc;padding:2px 6px;border-radius:4px;}label{font-weight:600;display:block;margin:12px 0 6px;}" )+
-         F(".notice{border-radius:6px;padding:12px 16px;margin:0 0 20px;border:1px solid transparent;}" )+
-         F(".notice.error{background:#2f1120;border-color:#7f1d1d;color:#fca5a5;}")+
-         F("</style></head><body><header><div class='wrap'>"
-           "<div style='display:flex;align-items:center;gap:12px'>"
-          "<a href='/' title='PS2 SD Server home'><img id='logoImg' src='/logo.png' alt='PS2 logo'></a>"
-          "<h1>PS2 SD Server</h1>"
-          "</div>"
-          "<div class='right'>"
-          "<form method='POST' action='/wipe' onsubmit=\"return confirm('Are you sure, you want to reset Wifi-Settings');\">"
-          "<button class='btn ghost danger' title='Wi-Fi-SSIDs löschen'>Reset</button>"
-          "</form>"
-          "</div>"
-          "</div></header><main>");
+  header += "<div class='right'>";
+  if (showReset) {
+    header += "<form method='POST' action='/wipe' onsubmit=\\\"return confirm('Are you sure, you want to reset Wifi-Settings');\\\">";
+    header += "<button class='btn ghost danger' title='Wi-Fi-SSIDs löschen'>Reset</button>";
+    header += "</form>";
+  }
+  header += "</div>";
+  header += "</div></header><main>";
+  return header;
 };
 
 
@@ -279,7 +293,7 @@ void startCaptivePortal() {
   // Minimal portal pages to trigger OS captive detection, now with Wi‑Fi scan
   auto sendPortal = [scanToOptions](){
     String options = scanToOptions();
-    String page = htmlHeader("PS2 Setup") +
+    String page = htmlHeader("PS2 Setup", false) +
       F("<h2>Wi‑Fi Setup</h2>") +
       (captiveStatusMessage.length() ? (String("<div class='notice") + (captiveStatusIsError ? " error'" : "'") + ">" + captiveStatusMessage + "</div>") : String()) +
       F("<form method='POST' action='/save' onsubmit=\"document.getElementById('ssid').value=document.getElementById('ssidSel').value;\">") +
@@ -309,7 +323,11 @@ void startCaptivePortal() {
       return;
     }
 
+    lastDisconnectReason = WIFI_REASON_UNSPECIFIED;
+    lastDisconnectReasonValid = false;
+    skipStaDisconnectEvents++;
     WiFi.disconnect(false, false);
+    drainSkippedDisconnects();
     WiFi.persistent(false);
     WiFi.begin(ssid.c_str(), pass.c_str());
     wl_status_t status = WiFi.waitForConnectResult(WIFI_CONNECT_TIMEOUT_MS);
@@ -319,12 +337,16 @@ void startCaptivePortal() {
       saveCreds(ssid, pass);
       captiveStatusMessage = "";
       captiveStatusIsError = false;
-      server.send(200, "text/html", htmlHeader("Saved") + F("<p>Saved. Rebooting…</p>") + htmlFooter());
+      server.send(200, "text/html", htmlHeader("Saved", false) + F("<p>Saved. Rebooting…</p>") + htmlFooter());
       delay(500);
       ESP.restart();
     } else {
-      wifi_err_reason_t reason = static_cast<wifi_err_reason_t>(WiFi.reason());
+      wifi_err_reason_t reason = lastDisconnectReasonValid ? lastDisconnectReason
+                                                           : static_cast<wifi_err_reason_t>(WiFi.reason());
+      lastDisconnectReasonValid = false;
+      skipStaDisconnectEvents++;
       WiFi.disconnect(true, false);
+      drainSkippedDisconnects();
       WiFi.mode(WIFI_AP_STA);
       WiFi.softAP(AP_SSID, AP_PASS);
       if (reason == WIFI_REASON_AUTH_FAIL ||
@@ -600,7 +622,7 @@ void connectOrCaptive() {
 }
 
 // Wi‑Fi event handler for auto AP fallback
-void onWifiEvent(WiFiEvent_t event) {
+void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
 #if defined(ARDUINO_EVENT_WIFI_STA_DISCONNECTED) || defined(SYSTEM_EVENT_STA_DISCONNECTED)
   #if defined(ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
@@ -608,6 +630,12 @@ void onWifiEvent(WiFiEvent_t event) {
   #else
     case SYSTEM_EVENT_STA_DISCONNECTED:
   #endif
+      if (skipStaDisconnectEvents > 0) {
+        skipStaDisconnectEvents--;
+        break;
+      }
+      lastDisconnectReason = static_cast<wifi_err_reason_t>(info.wifi_sta_disconnected.reason);
+      lastDisconnectReasonValid = true;
       // If we were serving, fallback to AP with captive portal
       if (!captiveActive) {
         server.stop();
