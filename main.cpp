@@ -47,6 +47,9 @@ Preferences prefs;               // NVS for Wi‑Fi creds
 WebServer server(80);
 DNSServer dns;
 
+String captiveStatusMessage;
+bool captiveStatusIsError = false;
+
 // base64 decoder + logo handler (moved here so the handler is defined before registration)
 static inline int b64val(char c) {
   if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -205,6 +208,8 @@ String htmlHeader(const String& title) {
          F("button{background:#2563eb;color:#fff;border:none;padding:8px 14px;border-radius:6px;cursor:pointer;font-weight:600;}button:hover{background:#1d4ed8;}" )+
          F("input,select{background:#0f1729;color:#e8ecf4;border:1px solid #1f2a3c;border-radius:6px;padding:8px;}" )+
          F("form{margin:0;}code{background:#1f2a3c;color:#f8fafc;padding:2px 6px;border-radius:4px;}label{font-weight:600;display:block;margin:12px 0 6px;}" )+
+         F(".notice{border-radius:6px;padding:12px 16px;margin:0 0 20px;border:1px solid transparent;}" )+
+         F(".notice.error{background:#2f1120;border-color:#7f1d1d;color:#fca5a5;}")+
          F("</style></head><body><header><div class='wrap'>"
            "<div style='display:flex;align-items:center;gap:12px'>"
           "<a href='/' title='PS2 SD Server home'><img id='logoImg' src='/logo.png' alt='PS2 logo'></a>"
@@ -230,6 +235,8 @@ String htmlFooter() {
 // --------------- Captive Portal ---------------
 void startCaptivePortal() {
   captiveActive = true;
+  captiveStatusMessage = "";
+  captiveStatusIsError = false;
   // AP + STA to allow scanning while AP is active
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS);
@@ -273,6 +280,7 @@ void startCaptivePortal() {
     String options = scanToOptions();
     String page = htmlHeader("PS2 Setup") +
       F("<h2>Wi‑Fi Setup</h2>") +
+      (captiveStatusMessage.length() ? (String("<div class='notice") + (captiveStatusIsError ? " error'" : "'") + ">" + captiveStatusMessage + "</div>") : String()) +
       F("<form method='POST' action='/save' onsubmit=\"document.getElementById('ssid').value=document.getElementById('ssidSel').value;\">") +
       F("<label>Network</label><br>") +
       F("<select id='ssidSel' name='ssidSel' style='width:100%'>") + options + F("</select><br><br>") +
@@ -290,13 +298,37 @@ void startCaptivePortal() {
     sendPortal();
   });
 
-  server.on("/save", HTTP_POST, [](){
+  server.on("/save", HTTP_POST, [sendPortal](){
     String ssid = server.arg("ssid");
     String pass = server.arg("pass");
-    saveCreds(ssid, pass);
-    server.send(200, "text/html", htmlHeader("Saved") + F("<p>Saved. Rebooting…</p>") + htmlFooter());
-    delay(500);
-    ESP.restart();
+    if (ssid.isEmpty()) {
+      captiveStatusMessage = F("Please select a Wi‑Fi network.");
+      captiveStatusIsError = true;
+      sendPortal();
+      return;
+    }
+
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    uint32_t start = millis();
+    wl_status_t status = WL_IDLE_STATUS;
+    while ((status = WiFi.status()) != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
+      delay(200);
+    }
+
+    if (status == WL_CONNECTED) {
+      saveCreds(ssid, pass);
+      captiveStatusMessage = "";
+      captiveStatusIsError = false;
+      server.send(200, "text/html", htmlHeader("Saved") + F("<p>Saved. Rebooting…</p>") + htmlFooter());
+      delay(500);
+      ESP.restart();
+    } else {
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_AP_STA);
+      captiveStatusMessage = F("Incorrect password. Please try again.");
+      captiveStatusIsError = true;
+      sendPortal();
+    }
   });
 
   // logo route (serve embedded PNG)
