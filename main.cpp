@@ -95,8 +95,8 @@ void handleLogo() {
 
 bool captiveActive = false;
 bool sdReady = false;
-// Temporary: disable actual SD access for UI / layout checks
-#define SKIP_SD 1
+// Set to 1 when testing UI without an SD card attached.
+#define SKIP_SD 0
 
 // ----------------- Helpers -----------------
 struct WifiCreds { String ssid; String pass; };
@@ -142,19 +142,36 @@ bool beginSD() {
   return true;
 #else
   if (sdReady) return true;
+
   claimSD();
   delay(2);
-  if (!SD.begin(SD_CS_PIN, SPI, 40000000)) { // try 40 MHz; lower if unstable
-    // fallback slower
+
+  static const uint32_t kFrequencies[] = {
+      40000000, 20000000, 10000000, 4000000, 1000000, 400000};
+
+  for (uint32_t freq : kFrequencies) {
+    if (SD.begin(SD_CS_PIN, SPI, freq)) {
+      sdReady = true;
+      if (Serial) {
+        Serial.print(F("SD init ok @"));
+        Serial.print(freq / 1000000.0f, 1);
+        Serial.println(F(" MHz"));
+      }
+      return true;
+    }
+
+    if (Serial) {
+      Serial.print(F("SD init failed @"));
+      Serial.print(freq / 1000000.0f, 1);
+      Serial.println(F(" MHz, retrying..."));
+    }
+
     SD.end();
     delay(2);
-    if (!SD.begin(SD_CS_PIN, SPI, 10000000)) {
-      releaseSD();
-      return false;
-    }
   }
-  sdReady = true;
-  return true;
+
+  releaseSD();
+  return false;
 #endif
 }
 
